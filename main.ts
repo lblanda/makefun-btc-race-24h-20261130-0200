@@ -1,133 +1,215 @@
-// Crash-bounce BTC bot — make.fun btc-race-24h-20261130-0200.
-// Trades Coinbase Wrapped BTC (CBBTC) vs USDC on 1-minute bars, long only,
-// starting from 1,000 USDC of paper money. The harness replays one bar per
-// batch and the bot answers each batch with its orders; an order decided on
-// bar k fills at bar k+1's open, and a full-size round trip costs roughly
-// 26 bps in fees, slippage and price impact before the price moves at all.
+// Crash-bounce bot for the make.fun 24h CBBTC race.
 //
-// What the tape does on this pool: BTC drops in sharp legs and then snaps
-// back. The one-minute noise is only a few bps a bar, so anything fast
-// drowns in it, and the slow mean-reversion and trend rules in the baselines
-// all lose money on at least one published dev window. The rule that
-// survives is a crash bounce, traded rarely, with the entry confirmed on
-// two horizons at once:
-//   - ENTER, full size, when the close is down more than 60 bps over the
-//     last 30 bars or over the last 60 bars, AND the last 5 bars already
-//     bounce more than 15 bps upward. A steep drop whose 5-minute tape is
-//     turning up is an oversold leg finding its feet, not a slow bleed.
-//   - EXIT the whole position when the close prints 200 bps above the entry
-//     close (bank the recovery; the big legs run further than the 150 bps
-//     a tighter target would take), or 100 bps below it (the bounce failed
-//     — cut it before the next leg down).
-// The exit pair is what makes the rule hold up across regimes: with a
-// 150/70 exit it loses on a falling window, while 200/100 is positive on
-// every 24-hour dev window checked (2026-11-17, -18, -23 and this race's
-// own 2026-11-30 window, at 1x and at 2x fees). On this race's dev window
-// the rule makes +$1.97 on 2 round trips with a 1.6% maximum drawdown, so
-// it clears the dev gate; the 60/15 entry sits on a plateau, not a spike
-// (falls of 30–80 bps and bounces of 5–15 bps are all positive here).
-//
-// At most one position is ever held and at most one order is sent per batch.
-// Every comparison is exact bigint arithmetic on the bars' integer prices
-// (price_scale 5). There is no clock, no environment access and no
-// randomness anywhere, so the two graded executions produce identical orders.
+// Strategy, long only, full size, one position at a time. Buy with the whole
+// cash balance when the close has fallen more than 60 bps over the last 30
+// or 60 bars and has bounced more than 15 bps off its recent five-bar low.
+// Sell the whole position when the close reaches 200 bps above the entry
+// close or drops 100 bps below it. All money math is exact bigint
+// arithmetic; the bot never reads the clock, the environment, or randomness.
+// It speaks agent-fun/bars-replay/v1: hello once, then one batch per minute,
+// then done; it answers every batch with exactly one reply echoing its seq.
 
-import {
-  runBars,
-  type Bar,
-  type BarsState,
-  type OrderInput,
-} from './vendor/makefun-bars.ts';
+import * as readline from "node:readline";
 
-const ASSET = 'CBBTC';
-const SCALE = 10000n; // one basis point is 1/10000
-const SLIPPAGE_CAP_BPS = 100;
-
-// Entry: how far the close must have fallen, and over which lookbacks.
+const SYMBOL = "CBBTC";
+const BPS = 10000n;
 const FALL_BPS = 60n;
-const FALL_WINDOWS = [30, 60];
-// Entry confirmation: how far the close must have bounced over the last bars.
 const BOUNCE_BPS = 15n;
-const BOUNCE_WINDOW = 5;
-// Exit: bank the recovery, or cut the failed bounce.
 const WIN_BPS = 200n;
 const LOSE_BPS = 100n;
+const MAX_SLIPPAGE_BPS = 100;
+const MIN_BARS = 60;
 
-/** Closes seen so far, oldest first, as integer prices. */
-const history: bigint[] = [];
-/** Close the open position was bought at; null while flat. */
-let boughtAt: bigint | null = null;
+type Order =
+  | { side: "buy"; client_id: string; symbol: string; notional_quote_units: string; max_slippage_bps: number }
+  | { side: "sell"; client_id: string; symbol: string; qty: string; max_slippage_bps: number };
 
-/** Basis-point move of the latest close vs the close `lookback` bars ago. */
-function moveBps(lookback: number): bigint | null {
-  if (history.length <= lookback) return null;
-  const latest = history[history.length - 1];
-  const earlier = history[history.length - 1 - lookback];
-  return ((latest - earlier) * SCALE) / earlier;
+interface FillMsg {
+  client_id: string;
+  symbol: string;
+  side: string;
+  status: string;
+  reason: string | null;
+  decided_bar: number;
+  fill_bar: number;
+  price: string;
+  qty: string;
+  notional_quote_units: string;
+  fee_quote_units: string;
 }
 
-/** True when the close has fallen steeply on either lookback horizon. */
-function hasSteepFall(): boolean {
-  return FALL_WINDOWS.some((w) => {
-    const fall = moveBps(w);
-    return fall !== null && fall < -FALL_BPS;
-  });
+interface PositionMsg {
+  symbol: string;
+  qty: string;
+  cost_quote_units: string;
 }
 
-/** True when a steep fall on either horizon is already bouncing back. */
-function crashBounceNow(): boolean {
-  const bounce = moveBps(BOUNCE_WINDOW);
-  if (bounce === null || bounce <= BOUNCE_BPS) return false;
-  return hasSteepFall();
+interface AccountMsg {
+  cash_quote_units: string;
+  positions: PositionMsg[];
+  equity_quote_units: string;
 }
 
-/** True when the open position, bought at `entry`, should be closed now. */
-function shouldExit(entry: bigint, close: bigint): boolean {
-  const bankAt = (entry * (SCALE + WIN_BPS)) / SCALE;
-  const cutAt = (entry * (SCALE - LOSE_BPS)) / SCALE;
-  return close >= bankAt || close < cutAt;
+interface BarMsg {
+  symbol: string;
+  t: number;
+  o: string;
+  h: string;
+  l: string;
+  c: string;
+  v: string | null;
+  o_depth: string[];
+  c_depth: string[];
 }
 
-await runBars({
-  onBatch(state: BarsState, batch: { bars: Bar[] }): OrderInput[] {
-    const bar = batch.bars.find((b) => b.symbol === ASSET);
-    if (bar === undefined) return [];
-    const close = BigInt(bar.c);
-    history.push(close);
+interface BatchMsg {
+  type: string;
+  seq: number;
+  t: number;
+  bars: BarMsg[];
+  fills: FillMsg[];
+  account: AccountMsg;
+}
 
-    const held = state.positions.get(ASSET);
-    if (held === undefined) boughtAt = null;
+interface PendingOrder {
+  side: "buy" | "sell";
+  clientId: string;
+  entryClose: bigint;
+}
 
-    if (held === undefined) {
-      if (!crashBounceNow()) return [];
-      const cash = state.cash;
-      if (cash <= 0n) return [];
-      boughtAt = close;
-      return [
-        {
-          side: 'buy',
-          symbol: ASSET,
-          notional_quote_units: cash,
-          max_slippage_bps: SLIPPAGE_CAP_BPS,
-        },
-      ];
+const closes: bigint[] = [];
+let warmupBars = 0;
+let batchesSeen = 0;
+let orderCounter = 0;
+let longPosition = false;
+let entryClose = 0n;
+let pending: PendingOrder | null = null;
+
+// True when `now` sits more than `bps` basis points below `ago`.
+function fellMoreThan(now: bigint, ago: bigint, bps: bigint): boolean {
+  return now * BPS < ago * (BPS - bps);
+}
+
+// True when `now` sits more than `bps` basis points above `low`.
+function roseMoreThan(now: bigint, low: bigint, bps: bigint): boolean {
+  return now * BPS > low * (BPS + bps);
+}
+
+// True when the close has fallen more than FALL_BPS over the last 30 or 60 bars.
+function hasSteepFall(closes: bigint[], n: number): boolean {
+  const now = closes[n];
+  return fellMoreThan(now, closes[n - 30], FALL_BPS) || fellMoreThan(now, closes[n - 60], FALL_BPS);
+}
+
+// True when the close has risen more than BOUNCE_BPS off its recent five-bar low.
+function hasBounce(closes: bigint[], n: number): boolean {
+  const now = closes[n];
+  let low = now;
+  for (let i = n - 4; i < n; i += 1) {
+    if (closes[i] < low) {
+      low = closes[i];
     }
+  }
+  return roseMoreThan(now, low, BOUNCE_BPS);
+}
 
-    // Holding with no entry on record (a buy whose decision batch was never
-    // seen): sit tight until the position is gone rather than guess an exit.
-    if (boughtAt === null) return [];
-
-    if (shouldExit(boughtAt, close)) {
-      boughtAt = null;
-      return [
-        {
-          side: 'sell',
-          symbol: ASSET,
-          qty: held.qty,
-          max_slippage_bps: SLIPPAGE_CAP_BPS,
-        },
-      ];
+function decide(batch: BatchMsg): Order[] {
+  const orders: Order[] = [];
+  const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+  if (bar !== undefined) {
+    closes.push(BigInt(bar.c));
+  }
+  if (pending !== null || bar === undefined) {
+    return orders;
+  }
+  if (batchesSeen < warmupBars || closes.length <= MIN_BARS) {
+    return orders;
+  }
+  const n = closes.length - 1;
+  const now = closes[n];
+  if (longPosition) {
+    const hitTarget = now * BPS >= entryClose * (BPS + WIN_BPS);
+    const hitStop = now * BPS < entryClose * (BPS - LOSE_BPS);
+    if (hitTarget || hitStop) {
+      const position = batch.account.positions.find((p) => p.symbol === SYMBOL);
+      if (position !== undefined && BigInt(position.qty) > 0n) {
+        orderCounter += 1;
+        const clientId = `s${orderCounter}`;
+        orders.push({
+          side: "sell",
+          client_id: clientId,
+          symbol: SYMBOL,
+          qty: position.qty,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+        });
+        pending = { side: "sell", clientId, entryClose: 0n };
+      }
     }
-    return [];
-  },
-});
+    return orders;
+  }
+  if (hasSteepFall(closes, n) && hasBounce(closes, n)) {
+    const cash = BigInt(batch.account.cash_quote_units);
+    if (cash > 0n) {
+      orderCounter += 1;
+      const clientId = `b${orderCounter}`;
+      orders.push({
+        side: "buy",
+        client_id: clientId,
+        symbol: SYMBOL,
+        notional_quote_units: cash.toString(),
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      });
+      pending = { side: "buy", clientId, entryClose: now };
+    }
+  }
+  return orders;
+}
+
+function reconcileFills(batch: BatchMsg): void {
+  if (pending === null) {
+    return;
+  }
+  for (const fill of batch.fills) {
+    if (fill.client_id !== pending.clientId) {
+      continue;
+    }
+    if (fill.status === "filled" && pending.side === "buy") {
+      longPosition = true;
+      entryClose = pending.entryClose;
+    }
+    if (fill.status === "filled" && pending.side === "sell") {
+      longPosition = false;
+      entryClose = 0n;
+    }
+    pending = null;
+  }
+}
+
+async function main(): Promise<void> {
+  const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (line.trim() === "") {
+      continue;
+    }
+    const message = JSON.parse(line) as { type?: unknown; [key: string]: unknown };
+    if (message.type === "hello") {
+      if (typeof message.warmup_bars === "number") {
+        warmupBars = message.warmup_bars;
+      }
+      continue;
+    }
+    if (message.type === "done") {
+      process.exit(0);
+    }
+    if (message.type !== "batch") {
+      continue;
+    }
+    const batch = message as unknown as BatchMsg;
+    reconcileFills(batch);
+    const orders = decide(batch);
+    batchesSeen += 1;
+    process.stdout.write(JSON.stringify({ type: "reply", seq: batch.seq, orders }) + "\n");
+  }
+}
+
+void main();
