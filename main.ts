@@ -101,16 +101,10 @@ function hasSteepFall(closes: bigint[], n: number): boolean {
   return fellMoreThan(now, closes[n - 30], FALL_BPS) || fellMoreThan(now, closes[n - 60], FALL_BPS);
 }
 
-// True when the close has risen more than BOUNCE_BPS off its recent five-bar low.
+// True when the close has risen more than BOUNCE_BPS from the close five bars ago.
 function hasBounce(closes: bigint[], n: number): boolean {
   const now = closes[n];
-  let low = closes[n - 5];
-  for (let i = n - 4; i < n; i += 1) {
-    if (closes[i] < low) {
-      low = closes[i];
-    }
-  }
-  return roseMoreThan(now, low, BOUNCE_BPS);
+  return roseMoreThan(now, closes[n - 5], BOUNCE_BPS);
 }
 
 function decide(batch: BatchMsg): Order[] {
