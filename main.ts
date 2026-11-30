@@ -104,7 +104,7 @@ function hasSteepFall(closes: bigint[], n: number): boolean {
 // True when the close has risen more than BOUNCE_BPS off its recent five-bar low.
 function hasBounce(closes: bigint[], n: number): boolean {
   const now = closes[n];
-  let low = now;
+  let low = closes[n - 5];
   for (let i = n - 4; i < n; i += 1) {
     if (closes[i] < low) {
       low = closes[i];
