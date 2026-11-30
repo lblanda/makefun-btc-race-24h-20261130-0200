@@ -175,7 +175,7 @@ function reconcileFills(batch: BatchMsg): void {
     }
     if (fill.status === "filled" && pending.side === "buy") {
       longPosition = true;
-      entryClose = BigInt(fill.price);
+      entryClose = pending.entryClose;
     }
     if (fill.status === "filled" && pending.side === "sell") {
       longPosition = false;
